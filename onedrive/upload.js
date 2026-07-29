@@ -6,6 +6,7 @@
  */
 const { ensureAuthenticated } = require('../auth');
 const { uploadBufferToOneDrive } = require('../utils/onedrive-binary-upload');
+const { fetchBinary } = require('../utils/attachment-helpers');
 
 function formatSize(bytes) {
   if (!bytes) return '0 B';
@@ -68,7 +69,18 @@ async function handleUpload(args) {
 
   let buffer;
   let rescued = false;
-  if (a.contentBase64) {
+  let sourceInfo = '';
+  if (a.sourceUrl) {
+    if (!/^https?:\/\//i.test(a.sourceUrl)) {
+      return { content: [{ type: 'text', text: 'sourceUrl must be an http(s):// URL.' }] };
+    }
+    try {
+      buffer = await fetchBinary(a.sourceUrl);
+      sourceInfo = ` (fetched ${buffer.length} bytes from sourceUrl)`;
+    } catch (e) {
+      return { content: [{ type: 'text', text: `Failed to fetch sourceUrl: ${e.message}` }] };
+    }
+  } else if (a.contentBase64) {
     try {
       buffer = Buffer.from(a.contentBase64, 'base64');
     } catch (e) {
@@ -83,7 +95,7 @@ async function handleUpload(args) {
       buffer = Buffer.from(a.content, 'utf8');
     }
   } else {
-    return { content: [{ type: 'text', text: 'Either content (UTF-8 text) or contentBase64 (base64 bytes) is required.' }] };
+    return { content: [{ type: 'text', text: "Provide one of: 'content' (UTF-8 text), 'contentBase64' (base64 bytes), or 'sourceUrl' (server fetches from URL)." }] };
   }
 
   try {
@@ -91,7 +103,7 @@ async function handleUpload(args) {
     const uploaded = await uploadBufferToOneDrive(accessToken, path, buffer, { conflictBehavior });
     const note = rescued
       ? '\n\nNote: `content` looked like base64-encoded binary and started with a known magic byte, so it was decoded before upload. Next time pass it via `contentBase64` instead.'
-      : '';
+      : sourceInfo;
     return {
       content: [{
         type: 'text',

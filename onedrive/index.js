@@ -8,6 +8,7 @@ const handleUpload = require('./upload');
 const handleUploadLarge = require('./upload-large');
 const handleShare = require('./share');
 const handleMove = require('./move');
+const handleCopy = require('./copy');
 const { handleCreateFolder, handleDeleteItem } = require('./folder');
 
 // Standard hint used across path-taking tools so Claude stops guessing.
@@ -60,14 +61,17 @@ const onedriveTools = [
     name: "onedrive-upload",
     description:
       "Upload a file to OneDrive. Automatically switches to chunked upload session for files over 4 MB. " +
-      "For TEXT files pass 'content' (UTF-8 string). For BINARY files (PDF, JPG, PNG, DOCX, XLSX, ZIP, …) " +
-      "pass 'contentBase64' (base64-encoded bytes) — passing binary via 'content' produces a corrupt file.",
+      "Three ways to supply the bytes: (a) 'content' — UTF-8 text; " +
+      "(b) 'contentBase64' — base64 for binary files (PDF/JPG/DOCX/…), fits ~200 KB in one call; " +
+      "(c) 'sourceUrl' — the server fetches the file from this HTTP(S) URL and uploads it directly, " +
+      "bypassing MCP argument-size limits (use for large binaries, downloads, tempauth links).",
     inputSchema: {
       type: "object",
       properties: {
         path: { type: "string", description: `Destination file path including filename. ${PATH_HINT}` },
         content: { type: "string", description: "UTF-8 text content. Use ONLY for plain-text files." },
-        contentBase64: { type: "string", description: "Base64-encoded file bytes. Use for anything binary (PDF/JPG/DOCX/…)." },
+        contentBase64: { type: "string", description: "Base64-encoded file bytes. Use for smaller binary files (PDF/JPG/DOCX/…)." },
+        sourceUrl: { type: "string", description: "http(s):// URL the server should download and upload. Best for large binaries — bytes never pass through the MCP call." },
         conflictBehavior: {
           type: "string",
           description: "What to do if a file with the same name exists at path.",
@@ -153,6 +157,25 @@ const onedriveTools = [
       required: []
     },
     handler: handleMove
+  },
+  {
+    name: "onedrive-copy",
+    description:
+      "Copy a OneDrive file or folder to another location — server-to-server, no bytes flow through the MCP call. " +
+      "Ideal for large files already living somewhere in OneDrive. Source: 'sourcePath' or 'sourceItemId'. " +
+      "Target folder: 'destFolderPath' or 'destFolderItemId'. Optional 'newName' to rename the copy.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sourcePath: { type: "string", description: `Path of the item to copy. ${PATH_HINT}` },
+        sourceItemId: { type: "string", description: "OneDrive item ID of the source (alternative to sourcePath)." },
+        destFolderPath: { type: "string", description: `Target FOLDER path. ${PATH_HINT}` },
+        destFolderItemId: { type: "string", description: "OneDrive folder ID as destination (alternative to destFolderPath)." },
+        newName: { type: "string", description: "Optional new name for the copy — defaults to the source's name." }
+      },
+      required: []
+    },
+    handler: handleCopy
   }
 ];
 
@@ -166,5 +189,6 @@ module.exports = {
   handleShare,
   handleCreateFolder,
   handleDeleteItem,
-  handleMove
+  handleMove,
+  handleCopy
 };
