@@ -93,3 +93,19 @@ the rest of Graph. Things that work on `/me/messages`, `/me/events` and
 
 If you add a new Graph integration, test against `/me/todo/*` before
 trusting that "Graph accepts this" — it's the canary endpoint here.
+
+### Mail threading
+
+`POST /me/sendMail` and `POST /me/messages` always start a NEW conversation —
+there is no way to make them continue an existing thread, because Graph owns
+`conversationId` and the `In-Reply-To` / `References` headers. Answering a
+message therefore *has* to go through
+`/me/messages/{id}/createReply|createReplyAll|createForward`
+(see `email/reply.js`), which returns a draft that already carries the
+threading headers and the quoted original.
+
+Two consequences worth remembering:
+- Never PATCH such a draft's `body` outright — that wipes the quoted
+  history. Prepend to the existing `body.content` instead.
+- Attachments go onto the draft via
+  `POST /me/messages/{draftId}/attachments`, not in the create call.

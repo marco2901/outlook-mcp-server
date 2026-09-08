@@ -15,7 +15,7 @@ Komplett vom Upstream geerbt:
 
 | Bereich | Tools |
 |---|---|
-| **Mail** | list/search/read/send/move/delete, draft, mark‑as‑read, list/get attachments |
+| **Mail** | list/search/read/send/move/delete, draft, mark‑as‑read, list/get attachments, **reply / reply‑all / forward (thread‑erhaltend)**, send‑draft |
 | **Kalender** | list/create/cancel/accept/decline/delete events |
 | **Aufgaben (To Do)** | list‑lists, list/get/create/update/delete tasks |
 | **Folder** | list, create, move |
