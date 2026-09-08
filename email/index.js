@@ -10,6 +10,8 @@ const handleMarkAsRead = require('./mark-as-read');
 const handleDeleteEmail = require('./delete');
 const handleListAttachments = require('./list-attachments');
 const handleGetAttachment = require('./get-attachment');
+const { handleReplyEmail, handleForwardEmail } = require('./reply');
+const handleSendDraft = require('./send-draft');
 
 // Reusable schema fragment for the `attachments` array on send-email / draft-email.
 const ATTACHMENTS_SCHEMA = {
@@ -115,7 +117,12 @@ const emailTools = [
   },
   {
     name: "send-email",
-    description: "Composes and sends a new email. Supports plain text/HTML content and file attachments (inline base64 or loaded from OneDrive).",
+    description:
+      "Starts a NEW email conversation. Supports plain text/HTML content and file attachments " +
+      "(inline base64 or loaded from OneDrive). " +
+      "Do NOT use this to answer an existing message — it always opens a new thread, so the " +
+      "recipient loses the conversation history. Use reply-email (or forward-email) instead " +
+      "whenever you have the id of a message you are responding to.",
     inputSchema: {
       type: "object",
       properties: {
@@ -261,6 +268,68 @@ const emailTools = [
       required: ["id", "attachmentId"]
     },
     handler: handleGetAttachment
+  },
+  {
+    name: "reply-email",
+    description:
+      "Replies to an existing email and KEEPS IT IN THE SAME THREAD (sets conversationId plus the " +
+      "In-Reply-To / References headers, and quotes the original underneath your text). " +
+      "This is the correct tool for answering any message — send-email would start a new conversation. " +
+      "Defaults to creating a draft so you can review it; pass send=true to send immediately. " +
+      "Set replyAll=true to include all original recipients.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "ID of the message being replied to (from list-emails / search-emails / read-email)." },
+        body: { type: "string", description: "Your reply text. Inserted ABOVE the quoted original — the quote is preserved automatically." },
+        isHtml: { type: "boolean", description: "Force HTML (true) or plain text (false). Default: match the original message's format." },
+        replyAll: { type: "boolean", description: "Reply to all original recipients instead of just the sender. Default false." },
+        send: { type: "boolean", description: "true = send immediately. false (default) = create a draft and return its id for review." },
+        to: { type: "string", description: "Optional override of the To recipients (comma-separated). Default: whoever Graph picks for a reply." },
+        cc: { type: "string", description: "Optional additional CC recipients (comma-separated)." },
+        bcc: { type: "string", description: "Optional BCC recipients (comma-separated)." },
+        importance: { type: "string", enum: ["low", "normal", "high"], description: "Optional importance for the reply." },
+        attachments: ATTACHMENTS_SCHEMA
+      },
+      required: ["id"]
+    },
+    handler: handleReplyEmail
+  },
+  {
+    name: "forward-email",
+    description:
+      "Forwards an existing email to new recipients while keeping it in the original thread " +
+      "(original message and its attachments are carried over automatically). " +
+      "Defaults to creating a draft; pass send=true to send immediately.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "ID of the message to forward." },
+        to: { type: "string", description: "Recipient email addresses, comma-separated. Required." },
+        body: { type: "string", description: "Your comment. Inserted ABOVE the forwarded original." },
+        isHtml: { type: "boolean", description: "Force HTML (true) or plain text (false). Default: match the original." },
+        send: { type: "boolean", description: "true = send immediately. false (default) = create a draft and return its id." },
+        cc: { type: "string", description: "Optional CC recipients (comma-separated)." },
+        bcc: { type: "string", description: "Optional BCC recipients (comma-separated)." },
+        attachments: ATTACHMENTS_SCHEMA
+      },
+      required: ["id", "to"]
+    },
+    handler: handleForwardEmail
+  },
+  {
+    name: "send-draft",
+    description:
+      "Sends an existing draft by id — the second half of the review workflow used by " +
+      "draft-email, reply-email and forward-email. Threading is preserved for reply/forward drafts.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Draft ID returned by draft-email / reply-email / forward-email." }
+      },
+      required: ["id"]
+    },
+    handler: handleSendDraft
   }
 ];
 
@@ -274,5 +343,8 @@ module.exports = {
   handleMarkAsRead,
   handleDeleteEmail,
   handleListAttachments,
-  handleGetAttachment
+  handleGetAttachment,
+  handleReplyEmail,
+  handleForwardEmail,
+  handleSendDraft
 };
