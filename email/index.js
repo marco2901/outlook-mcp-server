@@ -12,6 +12,7 @@ const handleListAttachments = require('./list-attachments');
 const handleGetAttachment = require('./get-attachment');
 const { handleReplyEmail, handleForwardEmail } = require('./reply');
 const handleSendDraft = require('./send-draft');
+const handleUpdateDraft = require('./update-draft');
 
 // Reusable schema fragment for the `attachments` array on send-email / draft-email.
 const ATTACHMENTS_SCHEMA = {
@@ -167,10 +168,18 @@ const emailTools = [
   },
   {
     name: "draft-email",
-    description: "Creates and saves an email draft in Outlook. Supports file attachments (inline base64 or loaded from OneDrive).",
+    description:
+      "Creates a draft for a NEW conversation. Supports file attachments (inline base64 or loaded from OneDrive). " +
+      "If the draft answers an existing mail, pass replyToId (or use reply-email) so it stays in that thread. " +
+      "To change a draft that already exists, use update-draft — never create a second draft and delete the first: " +
+      "the user's Outlook keeps showing the old one.",
     inputSchema: {
       type: "object",
       properties: {
+        replyToId: {
+          type: "string",
+          description: "ID of the mail this draft answers. Makes it a threaded reply (same as reply-email) and revises an existing reply draft in that thread instead of adding another."
+        },
         to: {
           type: "string",
           description: "Comma-separated list of recipient email addresses"
@@ -275,13 +284,18 @@ const emailTools = [
       "Replies to an existing email and KEEPS IT IN THE SAME THREAD (sets conversationId plus the " +
       "In-Reply-To / References headers, and quotes the original underneath your text). " +
       "This is the correct tool for answering any message — send-email would start a new conversation. " +
-      "Defaults to creating a draft so you can review it; pass send=true to send immediately. " +
+      "ONE DRAFT PER THREAD: if the thread already has a reply draft, that draft is revised in place " +
+      "(same id) instead of creating another, and any extra reply drafts in the thread are moved to " +
+      "Deleted Items — so the draft the user opens in Outlook is always the current one. " +
+      "Defaults to a draft for review; pass send=true to send immediately. " +
       "Set replyAll=true to include all original recipients.",
     inputSchema: {
       type: "object",
       properties: {
-        id: { type: "string", description: "ID of the message being replied to (from list-emails / search-emails / read-email)." },
-        body: { type: "string", description: "Your reply text. Inserted ABOVE the quoted original — the quote is preserved automatically." },
+        id: { type: "string", description: "ID of the message being replied to (from list-emails / search-emails / read-email). A draft id also works and revises that draft." },
+        body: { type: "string", description: "Your complete reply text (greeting to signature). Replaces your own text above the quoted original — the quote is preserved automatically." },
+        newDraft: { type: "boolean", description: "Force a brand-new draft instead of revising the existing one in this thread. Older reply drafts in the thread are still removed. Default false." },
+        removeOtherDrafts: { type: "boolean", description: "Move superseded reply drafts of this thread to Deleted Items. Default true." },
         isHtml: { type: "boolean", description: "Force HTML (true) or plain text (false). Default: match the original message's format." },
         replyAll: { type: "boolean", description: "Reply to all original recipients instead of just the sender. Default false." },
         send: { type: "boolean", description: "true = send immediately. false (default) = create a draft and return its id for review." },
@@ -300,12 +314,14 @@ const emailTools = [
     description:
       "Forwards an existing email to new recipients while keeping it in the original thread " +
       "(original message and its attachments are carried over automatically). " +
+      "If the thread already has a forward draft, it is revised in place instead of adding another. " +
       "Defaults to creating a draft; pass send=true to send immediately.",
     inputSchema: {
       type: "object",
       properties: {
         id: { type: "string", description: "ID of the message to forward." },
-        to: { type: "string", description: "Recipient email addresses, comma-separated. Required." },
+        to: { type: "string", description: "Recipient email addresses, comma-separated. Required for a new forward; optional when an existing forward draft is revised." },
+        newDraft: { type: "boolean", description: "Force a new forward draft instead of revising the existing one. Default false." },
         body: { type: "string", description: "Your comment. Inserted ABOVE the forwarded original." },
         isHtml: { type: "boolean", description: "Force HTML (true) or plain text (false). Default: match the original." },
         send: { type: "boolean", description: "true = send immediately. false (default) = create a draft and return its id." },
@@ -313,9 +329,52 @@ const emailTools = [
         bcc: { type: "string", description: "Optional BCC recipients (comma-separated)." },
         attachments: ATTACHMENTS_SCHEMA
       },
-      required: ["id", "to"]
+      required: ["id"]
     },
     handler: handleForwardEmail
+  },
+  {
+    name: "update-draft",
+    description:
+      "Revises an existing draft IN PLACE — same draft id, same thread. Use this whenever a draft should be " +
+      "changed (\"überarbeite den Entwurf\", other wording, add/remove an attachment, change recipients). " +
+      "Never create a new draft and delete the old one instead: the user's Outlook keeps the old draft open " +
+      "and may even save it back. Pass body to replace your whole own text (the quoted original of a reply " +
+      "stays untouched), or replacements for small find-and-replace edits.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "ID of the draft to revise (from reply-email / draft-email / list-emails folder=drafts)." },
+        body: { type: "string", description: "New complete own text (greeting to signature). Replaces only the text above the quoted original." },
+        isHtml: { type: "boolean", description: "Treat body as HTML (true) or plain text (false). Default: auto." },
+        replacements: {
+          type: "array",
+          description: "Small edits instead of a full body: each {find, replace} is applied to your own text (not the quote).",
+          items: {
+            type: "object",
+            properties: {
+              find: { type: "string" },
+              replace: { type: "string" }
+            },
+            required: ["find"]
+          }
+        },
+        subject: { type: "string", description: "New subject. Leave out for replies — Outlook's AW:/RE: subject keeps the thread recognisable." },
+        to: { type: "string", description: "Replace the To recipients (comma-separated)." },
+        cc: { type: "string", description: "Replace the CC recipients (comma-separated, empty string clears)." },
+        bcc: { type: "string", description: "Replace the BCC recipients (comma-separated, empty string clears)." },
+        importance: { type: "string", enum: ["low", "normal", "high"] },
+        attachments: ATTACHMENTS_SCHEMA,
+        removeAttachments: {
+          type: "array",
+          items: { type: "string" },
+          description: "Attachment names or ids to remove from the draft."
+        },
+        replaceAttachments: { type: "boolean", description: "Remove all existing (non-inline) attachments before adding the new ones." }
+      },
+      required: ["id"]
+    },
+    handler: handleUpdateDraft
   },
   {
     name: "send-draft",

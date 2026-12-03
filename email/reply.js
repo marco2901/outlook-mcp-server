@@ -1,162 +1,157 @@
 /**
- * Reply / reply-all / forward on an existing message.
+ * Reply / reply-all / forward on an existing message — thread-preserving and
+ * one-draft-per-thread.
  *
- * Why a dedicated module: send-email and draft-email post a brand new
- * message object, so Outlook starts a NEW conversation every time. Only
- * Graph's createReply / createReplyAll / createForward endpoints carry the
- * conversationId plus the In-Reply-To / References internet headers that
- * keep the mail inside the original thread.
+ * Why a dedicated module: send-email and draft-email post a brand new message
+ * object, so Outlook starts a NEW conversation. Only Graph's createReply /
+ * createReplyAll / createForward endpoints set conversationId plus the
+ * In-Reply-To / References headers that keep a mail inside its thread.
  *
- * Flow used here (same for all three verbs):
- *   1. POST /me/messages/{id}/create{Reply|ReplyAll|Forward}  -> draft with
- *      the original quoted underneath and threading headers already set
- *   2. PATCH the draft to prepend the caller's text above the quote and to
- *      apply recipient overrides
- *   3. POST /me/messages/{draftId}/attachments per attachment (optional)
- *   4. POST /me/messages/{draftId}/send when send=true, otherwise return
- *      the draft id so the user can review it in Outlook first
+ * Draft lifecycle (the part that matters for the user in Outlook):
+ *   - If the thread already has a reply draft (or forward draft for
+ *     forward-email), that draft is REVISED IN PLACE: same item id, so the
+ *     draft Outlook shows in the conversation is always the current one.
+ *   - Only when there is none (or newDraft=true) a fresh threaded draft is
+ *     created via create{Reply|ReplyAll|Forward}.
+ *   - Any further drafts of the same kind in that thread are superseded and
+ *     moved to Deleted Items, so exactly one current draft remains.
  */
 const { callGraphAPI } = require('../utils/graph-api');
 const { ensureAuthenticated } = require('../auth');
-const { normalizeAttachments } = require('../utils/attachment-helpers');
+const {
+  FORWARD_PREFIX,
+  toRecipientList,
+  findDraftsInConversation,
+  removeDrafts,
+  updateDraftInPlace,
+  recipientsOf
+} = require('./draft-utils');
 
-function toRecipientList(value) {
-  if (!value) return undefined;
-  const raw = Array.isArray(value) ? value : String(value).split(',');
-  const list = raw
-    .map((e) => String(e).trim())
-    .filter(Boolean)
-    .map((address) => ({ emailAddress: { address } }));
-  return list.length > 0 ? list : undefined;
+const MESSAGE_FIELDS = 'id,subject,conversationId,isDraft,from,toRecipients,ccRecipients,body';
+
+async function getMessage(accessToken, id) {
+  return callGraphAPI(accessToken, 'GET', `me/messages/${encodeURIComponent(id)}`, null, {
+    $select: MESSAGE_FIELDS
+  });
+}
+
+async function myAddress(accessToken) {
+  try {
+    const me = await callGraphAPI(accessToken, 'GET', 'me', null, { $select: 'mail,userPrincipalName' });
+    return String((me && (me.mail || me.userPrincipalName)) || '').toLowerCase();
+  } catch {
+    return '';
+  }
 }
 
 /**
- * Put the caller's text above the quoted original instead of replacing it.
+ * Reply-all recipients for a draft that is being reused: original sender and
+ * all original recipients, without ourselves.
  */
-function prependToDraftBody(draftBody, text, isHtml) {
-  const originalContent = (draftBody && draftBody.content) || '';
-  const originalType = (draftBody && draftBody.contentType) || 'html';
-  const useHtml = isHtml === undefined
-    ? originalType.toLowerCase() === 'html'
-    : isHtml === true;
-
-  if (useHtml) {
-    const asHtml = /<[a-z][\s\S]*>/i.test(text)
-      ? text
-      : `<div>${escapeHtml(text).replace(/\n/g, '<br>')}</div>`;
-    return { contentType: 'HTML', content: `${asHtml}<br>${originalContent}` };
-  }
-  return { contentType: 'Text', content: `${text}\n\n${originalContent}` };
-}
-
-function escapeHtml(str) {
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+async function replyAllRecipients(accessToken, source) {
+  const me = await myAddress(accessToken);
+  const notMe = (r) => r && r.emailAddress && r.emailAddress.address &&
+    r.emailAddress.address.toLowerCase() !== me;
+  const to = [source.from, ...(source.toRecipients || [])].filter(notMe);
+  const cc = (source.ccRecipients || []).filter(notMe);
+  const uniq = (list) => {
+    const seen = new Set();
+    return list.filter((r) => {
+      const k = r.emailAddress.address.toLowerCase();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  };
+  return { to: uniq(to), cc: uniq(cc) };
 }
 
 /**
  * Shared implementation for reply / replyAll / forward.
- * @param {object} args
  * @param {'createReply'|'createReplyAll'|'createForward'} action
- * @param {string} verb - human label used in the response text
  */
-async function buildThreadedDraft(args, action, verb) {
+async function threadedDraft(args, action, verb) {
   const a = args || {};
-  const sourceId = a.id;
+  const kind = action === 'createForward' ? 'forward' : 'reply';
 
-  if (!sourceId) {
+  if (!a.id) {
     return { content: [{ type: 'text', text: 'Email id is required (the message you are replying to / forwarding).' }] };
-  }
-  if (action === 'createForward' && !a.to) {
-    return { content: [{ type: 'text', text: "'to' is required when forwarding — specify at least one recipient." }] };
   }
 
   try {
     const accessToken = await ensureAuthenticated();
-
-    // 1. Create the threaded draft. Graph fills in conversationId,
-    //    In-Reply-To and References for us.
-    const draft = await callGraphAPI(
-      accessToken,
-      'POST',
-      `me/messages/${encodeURIComponent(sourceId)}/${action}`
-    );
-
-    if (!draft || !draft.id) {
-      return { content: [{ type: 'text', text: `Graph did not return a draft for ${verb}.` }] };
+    const source = await getMessage(accessToken, a.id);
+    if (!source || !source.id) {
+      return { content: [{ type: 'text', text: `Message ${a.id} not found.` }] };
     }
 
-    // 2. Prepend the caller's text and apply recipient overrides.
-    const patch = {};
-    if (typeof a.body === 'string' && a.body.length > 0) {
-      patch.body = prependToDraftBody(draft.body, a.body, a.isHtml);
-    }
-    const to = toRecipientList(a.to);
-    const cc = toRecipientList(a.cc);
-    const bcc = toRecipientList(a.bcc);
-    if (to) patch.toRecipients = to;
-    if (cc) patch.ccRecipients = cc;
-    if (bcc) patch.bccRecipients = bcc;
-    if (a.subject !== undefined) patch.subject = a.subject;
-    if (a.importance !== undefined) patch.importance = a.importance;
+    const existing = source.isDraft
+      // The caller passed a draft id: revise exactly that draft.
+      ? [source]
+      : await findDraftsInConversation(accessToken, source.conversationId, kind);
 
-    let current = draft;
-    if (Object.keys(patch).length > 0) {
-      current = await callGraphAPI(
-        accessToken,
-        'PATCH',
-        `me/messages/${encodeURIComponent(draft.id)}`,
-        patch
-      );
+    if (kind === 'forward' && !source.isDraft && existing.length === 0 && !a.to) {
+      return { content: [{ type: 'text', text: "'to' is required when forwarding — specify at least one recipient." }] };
     }
 
-    // 3. Attachments — added one by one to the existing draft.
-    const graphAttachments = await normalizeAttachments(accessToken, a.attachments);
-    for (const attachment of graphAttachments) {
-      await callGraphAPI(
-        accessToken,
-        'POST',
-        `me/messages/${encodeURIComponent(draft.id)}/attachments`,
-        attachment
-      );
+    const changeArgs = { ...a };
+    let draft;
+    let reused = false;
+
+    if (existing.length > 0 && a.newDraft !== true) {
+      // Revise the current draft in place.
+      draft = existing[0].body ? existing[0] : await getMessage(accessToken, existing[0].id);
+      reused = true;
+      if (action === 'createReplyAll' && a.to === undefined && a.cc === undefined && !source.isDraft) {
+        const r = await replyAllRecipients(accessToken, source);
+        changeArgs.to = r.to;
+        changeArgs.cc = r.cc;
+      }
+    } else {
+      // No draft in this thread yet (or a fresh one was requested).
+      const threadSource = source.isDraft ? null : source.id;
+      if (!threadSource) {
+        return { content: [{ type: 'text', text: 'newDraft=true needs the id of the original message, not of a draft.' }] };
+      }
+      draft = await callGraphAPI(accessToken, 'POST', `me/messages/${encodeURIComponent(threadSource)}/${action}`);
+      if (!draft || !draft.id) {
+        return { content: [{ type: 'text', text: `Graph did not return a draft for ${verb}.` }] };
+      }
     }
 
-    const recipients = (current.toRecipients || draft.toRecipients || [])
-      .map((r) => r.emailAddress && r.emailAddress.address)
-      .filter(Boolean)
-      .join(', ');
-    const attachmentSummary = graphAttachments.length > 0
-      ? `\nAttachments: ${graphAttachments.length} (${graphAttachments.map((x) => x.name).join(', ')})`
-      : '';
+    // Recipient lists from the tool come as strings; keep explicit arrays.
+    for (const f of ['to', 'cc', 'bcc']) {
+      if (typeof changeArgs[f] === 'string') changeArgs[f] = toRecipientList(changeArgs[f]);
+    }
 
-    // 4. Send now, or hand back the draft for review.
+    const { draft: current, notes } = await updateDraftInPlace(accessToken, draft, changeArgs);
+
+    // Exactly one current draft per thread: supersede the rest.
+    let removed = [];
+    if (a.removeOtherDrafts !== false && !source.isDraft) {
+      removed = await removeDrafts(accessToken, existing, draft.id);
+    }
+
+    const lines = [];
+    lines.push(reused
+      ? `${verb} draft revised in place (same draft, same thread — Outlook shows this one).`
+      : `${verb} draft created in the original thread.`);
+    lines.push('');
+    lines.push(`Draft ID: ${draft.id}`);
+    lines.push(`Subject:  ${(current && current.subject) || draft.subject}`);
+    lines.push(`To:       ${recipientsOf(current) || recipientsOf(draft) || '(unchanged)'}`);
+    if (removed.length) lines.push(`Superseded drafts moved to Deleted Items: ${removed.length}`);
+    for (const n of notes) lines.push(n);
+
     if (a.send === true) {
       await callGraphAPI(accessToken, 'POST', `me/messages/${encodeURIComponent(draft.id)}/send`);
-      return {
-        content: [{
-          type: 'text',
-          text:
-            `${verb} sent — stays in the original thread.\n\n` +
-            `Subject: ${current.subject || draft.subject}\n` +
-            `To:      ${recipients || '(unchanged from original)'}${attachmentSummary}`
-        }]
-      };
+      lines[0] = `${verb} sent — stays in the original thread.`;
+      return { content: [{ type: 'text', text: lines.join('\n') }] };
     }
 
-    return {
-      content: [{
-        type: 'text',
-        text:
-          `${verb} draft created in the original thread (not sent yet).\n\n` +
-          `Draft ID: ${draft.id}\n` +
-          `Subject:  ${current.subject || draft.subject}\n` +
-          `To:       ${recipients || '(unchanged from original)'}${attachmentSummary}\n\n` +
-          `Review it in Outlook, then send with send-draft (id = the Draft ID above), ` +
-          `or re-run this tool with send=true.`
-      }]
-    };
+    lines.push('');
+    lines.push('Not sent. To change it again, call update-draft (or this tool again) — do not create a new draft.');
+    return { content: [{ type: 'text', text: lines.join('\n') }] };
   } catch (error) {
     if (error.message === 'Authentication required') {
       return { content: [{ type: 'text', text: "Authentication required. Please use the 'authenticate' tool first." }] };
@@ -167,15 +162,11 @@ async function buildThreadedDraft(args, action, verb) {
 
 async function handleReplyEmail(args) {
   const replyAll = args && args.replyAll === true;
-  return buildThreadedDraft(
-    args,
-    replyAll ? 'createReplyAll' : 'createReply',
-    replyAll ? 'Reply-all' : 'Reply'
-  );
+  return threadedDraft(args, replyAll ? 'createReplyAll' : 'createReply', replyAll ? 'Reply-all' : 'Reply');
 }
 
 async function handleForwardEmail(args) {
-  return buildThreadedDraft(args, 'createForward', 'Forward');
+  return threadedDraft(args, 'createForward', 'Forward');
 }
 
-module.exports = { handleReplyEmail, handleForwardEmail };
+module.exports = { handleReplyEmail, handleForwardEmail, FORWARD_PREFIX };

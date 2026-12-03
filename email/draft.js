@@ -13,6 +13,14 @@ const { normalizeAttachments } = require('../utils/attachment-helpers');
  * @returns {object} - MCP response
  */
 async function handleDraftEmail(args) {
+  // A draft that answers an existing mail must live in that mail's thread.
+  // Delegate to the threaded reply flow (which also reuses an existing draft
+  // in the thread instead of piling up new ones).
+  if (args && args.replyToId) {
+    const { handleReplyEmail } = require('./reply');
+    return handleReplyEmail({ ...args, id: args.replyToId, send: false });
+  }
+
   const { to, cc, bcc, subject = '', body = '', importance = 'normal', attachments } = args || {};
 
   try {
