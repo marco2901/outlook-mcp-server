@@ -109,3 +109,19 @@ Two consequences worth remembering:
   history. Prepend to the existing `body.content` instead.
 - Attachments go onto the draft via
   `POST /me/messages/{draftId}/attachments`, not in the create call.
+
+### Drafts: revise in place, one per thread
+
+Never "revise" a draft by creating a new one and deleting the old one. Outlook
+keeps the draft that is open (or linked from the conversation view) under its
+item id, so the user lands in a stale copy, an open copy can be autosaved back,
+and the draft they just looked at disappears. Mailbox evidence (Dec 2026): 60
+superseded drafts in Deleted Items, up to seven versions of one mail per day.
+
+- `update-draft` and `email/draft-utils.js` PATCH the existing draft; only the
+  writer's own text above Exchange's quote markers (`messageReplySection`,
+  `divRplyFwdMsg`, `appendonsend`) is replaced.
+- `reply-email` / `forward-email` reuse the thread's existing draft of the same
+  kind and move any extra ones to Deleted Items (recoverable).
+- Graph's `$filter=conversationId eq '…'` on the whole mailbox is very slow;
+  scope it to `me/mailFolders/drafts/messages`.
